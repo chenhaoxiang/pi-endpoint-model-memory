@@ -2,7 +2,7 @@
   "name": "pi-endpoint-model-memory",
   "version": "0.4.0",
   "type": "module",
-  "description": "Restore the last selected Pi provider and model with endpoint validation and independent endpoint history.",
+  "description": "Restore the last selected Pi provider, model, and thinking level with endpoint validation and independent endpoint history.",
   "license": "MIT",
   "author": "chenhaoxiang",
   "repository": {

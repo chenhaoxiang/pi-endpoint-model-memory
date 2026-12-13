@@ -28,6 +28,8 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
 
   const enabled = (ctx: ExtensionContext): boolean =>
     ctx.mode === "tui" && launch.cliHost && !launch.ephemeral && pi.getFlag("endpoint-model-memory") === "on";
+  const sameModelIdentity = (a: EndpointModel | undefined, b: EndpointModel | undefined): boolean =>
+    a !== undefined && b !== undefined && a.provider === b.provider && a.id === b.id;
 
   pi.on("session_start", async (event: SessionStartEvent, ctx) => {
     const flag = pi.getFlag("endpoint-model-memory");
@@ -88,6 +90,10 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
           return;
         }
         if (thinking !== undefined) pi.setThinkingLevel(thinking);
+        if (sameModel && pi.getThinkingLevel() === originalThinking) {
+          restoreReason = "already-selected";
+          return;
+        }
         restoreReason = "restored";
         const thinkingNote = thinking === undefined ? "" : ` (thinking: ${pi.getThinkingLevel()})`;
         ctx.ui.notify(`Endpoint model memory: restored ${candidate.provider}/${candidate.id}${thinkingNote}.`, "info");
@@ -110,12 +116,13 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
   };
 
   pi.on("model_select", async (event: ModelSelectEvent, ctx) => {
-    if (!enabled(ctx) || restoring || ctx.model !== event.model) return;
+    const model = ctx.model;
+    if (!enabled(ctx) || restoring || !model || !sameModelIdentity(model, event.model)) return;
     const thinkingLevel = pi.getThinkingLevel();
-    observed = { model: event.model, thinkingLevel };
+    observed = { model, thinkingLevel };
     if (event.source === "restore") return;
     try {
-      if (!await rememberChoice(event.model, thinkingLevel)) {
+      if (!await rememberChoice(model, thinkingLevel)) {
         ctx.ui.notify("Endpoint model memory: this model has no supported configured endpoint; choice was not saved.", "warning");
       }
     } catch {
@@ -127,11 +134,13 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
     const model = ctx.model;
     // Pi applies a new model's default level before model_select, which records both.
     // Delayed notifications must not replay a restore or overwrite the live level.
-    if (!enabled(ctx) || restoring || !model || observed?.model !== model ||
-        event.level === observed.thinkingLevel || event.level !== pi.getThinkingLevel()) return;
+    if (!enabled(ctx) || restoring || !model || !sameModelIdentity(observed?.model, model) ||
+        event.level === observed!.thinkingLevel || event.level !== pi.getThinkingLevel()) return;
     observed = { model, thinkingLevel: event.level };
     try {
-      await rememberChoice(model, event.level);
+      if (!await rememberChoice(model, event.level)) {
+        ctx.ui.notify("Endpoint model memory: this model has no supported configured endpoint; choice was not saved.", "warning");
+      }
     } catch {
       ctx.ui.notify("Endpoint model memory: could not save the thinking level; active model is unchanged.", "warning");
     }
