@@ -1,24 +1,29 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import type { ThinkingLevelSelectEvent } from "@earendil-works/pi-coding-agent";
 import type { Endpoint } from "./endpoint.js";
 import { validIdentifier } from "./endpoint.js";
+
+export type ThinkingLevel = ThinkingLevelSelectEvent["level"];
+const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 export interface MemoryRecord {
   version: 1;
   endpointKey: string;
   provider: string;
   modelId: string;
+  thinkingLevel?: ThinkingLevel;
   updatedAt: string;
 }
 
 export interface MemoryStore {
   read(endpoint: Endpoint): Promise<MemoryRecord | undefined>;
-  remember(endpoint: Endpoint, modelId: string): Promise<void>;
+  remember(endpoint: Endpoint, modelId: string, thinkingLevel?: ThinkingLevel): Promise<void>;
   forget(endpoint: Endpoint): Promise<void | { lastSelectionUnavailable: boolean }>;
   // Optional for compatibility with injected endpoint-only stores.
   readLastSelection?(): Promise<MemoryRecord | undefined>;
-  rememberSelection?(endpoint: Endpoint, modelId: string): Promise<void>;
+  rememberSelection?(endpoint: Endpoint, modelId: string, thinkingLevel?: ThinkingLevel): Promise<void>;
 }
 
 function recordPath(directory: string, endpoint: Endpoint): string {
@@ -32,20 +37,28 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+function isThinkingLevel(value: unknown): value is ThinkingLevel {
+  return typeof value === "string" && THINKING_LEVELS.includes(value as ThinkingLevel);
+}
+
 function validate(value: unknown, endpoint?: Endpoint): MemoryRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid memory record");
   const record = value as Partial<MemoryRecord>;
   if (record.version !== 1 || typeof record.endpointKey !== "string" || !/^[a-f0-9]{64}$/u.test(record.endpointKey) ||
       !validIdentifier(record.provider) ||
       (endpoint && (record.endpointKey !== endpoint.key || record.provider !== endpoint.provider)) ||
-      !validIdentifier(record.modelId) || typeof record.updatedAt !== "string" ||
+      !validIdentifier(record.modelId) ||
+      (record.thinkingLevel !== undefined && !isThinkingLevel(record.thinkingLevel)) ||
+      typeof record.updatedAt !== "string" ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(record.updatedAt) ||
       !Number.isFinite(Date.parse(record.updatedAt)) ||
       new Date(record.updatedAt).toISOString() !== record.updatedAt) throw new Error("Invalid memory record");
   // Project the allowed fields instead of returning arbitrary disk content.
   return {
     version: 1, endpointKey: record.endpointKey, provider: record.provider,
-    modelId: record.modelId, updatedAt: record.updatedAt,
+    modelId: record.modelId,
+    ...(record.thinkingLevel === undefined ? {} : { thinkingLevel: record.thinkingLevel }),
+    updatedAt: record.updatedAt,
   };
 }
 
@@ -88,20 +101,24 @@ export class FileMemoryStore implements MemoryStore {
     return result;
   }
 
-  remember(endpoint: Endpoint, modelId: string): Promise<void> {
-    return this.save(endpoint, modelId, false);
+  remember(endpoint: Endpoint, modelId: string, thinkingLevel?: ThinkingLevel): Promise<void> {
+    return this.save(endpoint, modelId, false, thinkingLevel);
   }
 
-  rememberSelection(endpoint: Endpoint, modelId: string): Promise<void> {
-    return this.save(endpoint, modelId, true);
+  rememberSelection(endpoint: Endpoint, modelId: string, thinkingLevel?: ThinkingLevel): Promise<void> {
+    return this.save(endpoint, modelId, true, thinkingLevel);
   }
 
-  private save(endpoint: Endpoint, modelId: string, selection: boolean): Promise<void> {
+  private save(endpoint: Endpoint, modelId: string, selection: boolean, thinkingLevel?: ThinkingLevel): Promise<void> {
     const destination = recordPath(this.directory, endpoint);
-    if (!validIdentifier(modelId)) return Promise.reject(new Error("Invalid model ID"));
+    if (!validIdentifier(modelId) || (thinkingLevel !== undefined && !isThinkingLevel(thinkingLevel))) {
+      return Promise.reject(new Error("Invalid memory record"));
+    }
     const record: MemoryRecord = {
       version: 1, endpointKey: endpoint.key, provider: endpoint.provider,
-      modelId, updatedAt: new Date().toISOString(),
+      modelId,
+      ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+      updatedAt: new Date().toISOString(),
     };
     return this.enqueue(async () => {
       await this.writeRecord(destination, record);

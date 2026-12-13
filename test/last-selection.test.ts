@@ -11,6 +11,7 @@ import { endpointFor } from "../src/endpoint.js";
 import { launchPolicy } from "../src/launch.js";
 import type { LaunchPolicy } from "../src/launch.js";
 import { FileMemoryStore } from "../src/store.js";
+import type { ThinkingLevel } from "../src/store.js";
 import { cleanup, fixture } from "./fixtures.js";
 
 const defaultLaunch: LaunchPolicy = {
@@ -40,7 +41,7 @@ async function host() {
   const directory = join(agentDir, "endpoint-model-memory");
   const create = async (options: {
     provider?: string; launch?: Partial<LaunchPolicy>; reason?: SessionStartEvent["reason"];
-    mode?: "tui" | "rpc"; existing?: boolean; scoped?: boolean;
+    mode?: "tui" | "rpc"; existing?: boolean; scoped?: boolean; thinkingLevel?: ThinkingLevel;
   } = {}) => {
     // Each new host uses a separate store, just like a restarted Pi process.
     const store = new FileMemoryStore(directory);
@@ -62,7 +63,7 @@ async function host() {
     assert.deepEqual(loader.getExtensions().errors, []);
     const { session } = await createAgentSession({
       cwd: root, agentDir, modelRuntime: runtime, settingsManager: settings, sessionManager,
-      resourceLoader: loader, model, tools: [],
+      resourceLoader: loader, model, tools: [], thinkingLevel: options.thinkingLevel,
       scopedModels: options.scoped ? [{ model, thinkingLevel: "high" }] : undefined,
       sessionStartEvent: { type: "session_start", reason: options.reason ?? "startup" },
     });
@@ -76,36 +77,93 @@ async function host() {
     assert.deepEqual(errors, []);
     return { session, store, sessionManager, notifications };
   };
-  const select = async (provider: string, id = "recent") => {
+  const select = async (provider: string, id = "recent", thinkingLevel?: ThinkingLevel) => {
     const instance = await create({ launch: { explicitSelection: true } });
     try {
       const model = runtime.getModel(provider, id)!;
       await instance.session.setModel(model);
+      if (thinkingLevel !== undefined) {
+        instance.session.setThinkingLevel(thinkingLevel);
+        await instance.store.readLastSelection(); // Drain the async write initiated by Pi's thinking hook.
+      }
       return model;
     } finally { instance.session.dispose(); }
   };
   return { root, agentDir, providers, directory, runtime, settings, create, select };
 }
 
-test("cross-provider selection is recorded and restored after a fresh host restart", async () => {
+test("cross-provider model and a later thinking change are restored after a fresh host restart", async () => {
   const h = await host();
   try {
-    const chosen = await h.select("zai-coding-cn");
+    const chosen = await h.select("zai-coding-cn", "recent", "high");
     const endpoint = endpointFor(chosen)!;
     const saved = await new FileMemoryStore(h.directory).read(endpoint);
     const last = await new FileMemoryStore(h.directory).readLastSelection();
     assert.equal(saved?.provider, "zai-coding-cn");
     assert.equal(saved?.modelId, "recent");
+    assert.equal(saved?.thinkingLevel, "high");
+    assert.deepEqual(last, saved);
     const next = await h.create();
     try {
       assert.equal(next.session.model?.provider, "zai-coding-cn");
       assert.equal(next.session.model?.id, "recent");
-      assert.ok(next.notifications.some((message) => message.includes("restored zai-coding-cn/recent")));
+      assert.equal(next.session.thinkingLevel, "high");
+      assert.ok(next.notifications.some((message) => message.includes("restored zai-coding-cn/recent (thinking: high)")));
       assert.deepEqual(await next.store.read(endpoint), saved);
       assert.deepEqual(await next.store.readLastSelection(), last);
       assert.equal(h.settings.getDefaultProvider(), "codex-local");
       assert.equal(h.settings.getDefaultModel(), "default");
       assert.deepEqual(next.sessionManager.buildSessionContext().messages, []);
+    } finally { next.session.dispose(); }
+  } finally { await cleanup(h.root); }
+});
+
+test("changing thinking on the startup model alone survives a fresh host restart", async () => {
+  const h = await host();
+  try {
+    const first = await h.create();
+    try {
+      assert.equal(await first.store.readLastSelection(), undefined);
+      first.session.setThinkingLevel("off");
+      const saved = await first.store.readLastSelection();
+      assert.equal(saved?.provider, "codex-local");
+      assert.equal(saved?.modelId, "default");
+      assert.equal(saved?.thinkingLevel, "off");
+    } finally { first.session.dispose(); }
+    const next = await h.create();
+    try {
+      assert.equal(next.session.model?.id, "default");
+      assert.equal(next.session.thinkingLevel, "off");
+      assert.equal(next.sessionManager.getBranch().filter((entry) => entry.type === "model_change").length, 1);
+    } finally { next.session.dispose(); }
+  } finally { await cleanup(h.root); }
+});
+
+test("explicit startup thinking takes precedence over a saved level without changing memory", async () => {
+  const h = await host();
+  try {
+    await h.select("zai-coding-cn", "recent", "off");
+    const next = await h.create({ launch: { explicitThinking: true }, thinkingLevel: "high" });
+    try {
+      assert.equal(next.session.model?.provider, "zai-coding-cn");
+      assert.equal(next.session.thinkingLevel, "high");
+      assert.equal((await next.store.readLastSelection())?.thinkingLevel, "off");
+    } finally { next.session.dispose(); }
+  } finally { await cleanup(h.root); }
+});
+
+test("an unsupported saved thinking level is clamped by Pi and not saved as a new choice", async () => {
+  const h = await host();
+  try {
+    const candidate = h.runtime.getModel("zai-coding-cn", "recent")!;
+    const store = new FileMemoryStore(h.directory);
+    await store.rememberSelection(endpointFor(candidate)!, candidate.id, "max");
+    const next = await h.create();
+    try {
+      assert.equal(next.session.model?.id, candidate.id);
+      assert.equal(next.session.thinkingLevel, "high");
+      assert.equal((await next.store.readLastSelection())?.thinkingLevel, "max");
+      assert.ok(next.notifications.some((message) => message.includes("(thinking: high)")));
     } finally { next.session.dispose(); }
   } finally { await cleanup(h.root); }
 });

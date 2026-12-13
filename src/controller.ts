@@ -2,8 +2,9 @@ import type {
   ExtensionAPI, ExtensionContext, ModelSelectEvent, SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { endpointFor } from "./endpoint.js";
+import type { EndpointModel } from "./endpoint.js";
 import type { LaunchPolicy } from "./launch.js";
-import type { MemoryStore } from "./store.js";
+import type { MemoryStore, ThinkingLevel } from "./store.js";
 
 export interface ControllerOptions {
   store: MemoryStore;
@@ -14,6 +15,7 @@ export interface ControllerOptions {
 export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions): void {
   const { store, launch } = options;
   let restoring = false;
+  let observed: { model: ExtensionContext["model"]; thinkingLevel: ThinkingLevel } | undefined;
   // Session-local diagnosis only: never persisted, added to model context or used
   // to select a model. Old sessions without an observed attempt stay unknown.
   let restoreReason = "not-observed";
@@ -32,10 +34,12 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
     if (ctx.mode === "tui" && flag !== "on" && flag !== "off") {
       ctx.ui.notify("Endpoint model memory: expected 'on' or 'off'; automatic behavior disabled.", "warning");
     }
+    observed = undefined;
     if (!enabled(ctx)) {
       restoreReason = ctx.mode !== "tui" ? "non-tui" : !launch.cliHost ? "non-cli-host" : launch.ephemeral ? "ephemeral" : flag === "off" ? "disabled" : "invalid-flag";
       return;
     }
+    observed = { model: ctx.model, thinkingLevel: pi.getThinkingLevel() };
     if (!["startup", "new"].includes(event.reason)) { restoreReason = "session-resume-fork-or-reload"; return; }
     if (launch.explicitSelection) { restoreReason = "explicit-cli-selection"; return; }
     if (event.reason === "startup" && launch.sessionSelection) { restoreReason = "startup-session-selection"; return; }
@@ -43,8 +47,9 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
     if (ctx.sessionManager.getBranch().some((entry) =>
       ["message", "custom_message", "compaction", "branch_summary"].includes(entry.type))) { restoreReason = "existing-conversation"; return; }
     restoreReason = "checking-saved-choice";
-    const original = { provider: ctx.model.provider, id: ctx.model.id };
-    const startupEndpoint = endpointFor(ctx.model);
+    const original = ctx.model;
+    const originalThinking = observed.thinkingLevel;
+    const startupEndpoint = endpointFor(original);
     try {
       // An explicit provider keeps endpoint-only behavior. Without a last-choice
       // pointer, v0.1 records also remain usable without guessing global recency.
@@ -62,23 +67,32 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
         ctx.ui.notify("Endpoint model memory: saved model is unavailable for its endpoint/scope; keeping Pi's selection.", "warning");
         return;
       }
-      if (candidate.provider === original.provider && candidate.id === original.id) { restoreReason = "already-selected"; return; }
-      // Guard a concurrent selection while disk state was being read.
-      if (ctx.model?.provider !== original.provider || ctx.model.id !== original.id ||
-          endpointFor(ctx.model)?.key !== startupEndpoint?.key) { restoreReason = "selection-changed-during-read"; return; }
-      const thinking = pi.getThinkingLevel();
+      // Guard a concurrent model or thinking choice while disk state was being read.
+      if (!ctx.model || ctx.model.provider !== original.provider || ctx.model.id !== original.id ||
+          endpointFor(ctx.model)?.key !== startupEndpoint?.key || pi.getThinkingLevel() !== originalThinking) {
+        restoreReason = "selection-changed-during-read";
+        return;
+      }
+      const sameModel = candidate.provider === original.provider && candidate.id === original.id &&
+        remembered.endpointKey === startupEndpoint?.key;
+      const thinking = launch.explicitThinking ? originalThinking : remembered.thinkingLevel;
+      if (sameModel && (thinking === undefined || thinking === originalThinking)) {
+        restoreReason = "already-selected";
+        return;
+      }
       restoring = true;
       try {
-        const selected = await pi.setModel(candidate);
-        if (!selected) {
+        if (!sameModel && !await pi.setModel(candidate)) {
           restoreReason = "selection-refused";
           ctx.ui.notify("Endpoint model memory: model selection failed; keeping Pi's selection.", "warning");
           return;
         }
-        if (launch.explicitThinking) pi.setThinkingLevel(thinking);
+        if (thinking !== undefined) pi.setThinkingLevel(thinking);
         restoreReason = "restored";
-        ctx.ui.notify(`Endpoint model memory: restored ${candidate.provider}/${candidate.id}.`, "info");
+        const thinkingNote = thinking === undefined ? "" : ` (thinking: ${pi.getThinkingLevel()})`;
+        ctx.ui.notify(`Endpoint model memory: restored ${candidate.provider}/${candidate.id}${thinkingNote}.`, "info");
       } finally {
+        observed = { model: ctx.model, thinkingLevel: pi.getThinkingLevel() };
         restoring = false;
       }
     } catch {
@@ -87,23 +101,44 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
     }
   });
 
+  const rememberChoice = async (model: EndpointModel, thinkingLevel: ThinkingLevel): Promise<boolean> => {
+    const endpoint = endpointFor(model);
+    if (!endpoint) return false;
+    if (store.readLastSelection && store.rememberSelection) await store.rememberSelection(endpoint, model.id, thinkingLevel);
+    else await store.remember(endpoint, model.id, thinkingLevel);
+    return true;
+  };
+
   pi.on("model_select", async (event: ModelSelectEvent, ctx) => {
-    if (!enabled(ctx) || restoring || event.source === "restore") return;
-    const endpoint = endpointFor(event.model);
-    if (!endpoint) {
-      ctx.ui.notify("Endpoint model memory: this model has no supported configured endpoint; choice was not saved.", "warning");
-      return;
-    }
+    if (!enabled(ctx) || restoring || ctx.model !== event.model) return;
+    const thinkingLevel = pi.getThinkingLevel();
+    observed = { model: event.model, thinkingLevel };
+    if (event.source === "restore") return;
     try {
-      if (store.readLastSelection && store.rememberSelection) await store.rememberSelection(endpoint, event.model.id);
-      else await store.remember(endpoint, event.model.id);
+      if (!await rememberChoice(event.model, thinkingLevel)) {
+        ctx.ui.notify("Endpoint model memory: this model has no supported configured endpoint; choice was not saved.", "warning");
+      }
     } catch {
       ctx.ui.notify("Endpoint model memory: could not save the model choice; active model is unchanged.", "warning");
     }
   });
 
+  pi.on("thinking_level_select", async (event, ctx) => {
+    const model = ctx.model;
+    // Pi applies a new model's default level before model_select, which records both.
+    // Delayed notifications must not replay a restore or overwrite the live level.
+    if (!enabled(ctx) || restoring || !model || observed?.model !== model ||
+        event.level === observed.thinkingLevel || event.level !== pi.getThinkingLevel()) return;
+    observed = { model, thinkingLevel: event.level };
+    try {
+      await rememberChoice(model, event.level);
+    } catch {
+      ctx.ui.notify("Endpoint model memory: could not save the thinking level; active model is unchanged.", "warning");
+    }
+  });
+
   pi.registerCommand("endpoint-model-memory", {
-    description: "Inspect endpoint model memory and the last provider/model choice, or forget the current endpoint's choice",
+    description: "Inspect the saved model and thinking level, or forget the current endpoint's choice",
     handler: async (args, ctx) => {
       const action = args.trim() || "status";
       if (!["status", "forget"].includes(action)) {
@@ -116,7 +151,9 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
         if (!(store.readLastSelection && store.rememberSelection)) return "No globally remembered selection.";
         try {
           const last = await store.readLastSelection();
-          return last ? `Last selected: ${last.provider}/${last.modelId}\nLast updated: ${last.updatedAt}` : "No globally remembered selection.";
+          return last
+            ? `Last selected: ${last.provider}/${last.modelId}\nThinking: ${last.thinkingLevel ?? "not saved"}\nLast updated: ${last.updatedAt}`
+            : "No globally remembered selection.";
         } catch {
           return "Last selected: unavailable (saved state is corrupt or unreadable).";
         }
@@ -143,7 +180,9 @@ export function registerModelMemory(pi: ExtensionAPI, options: ControllerOptions
         }
         const record = await store.read(endpoint);
         const state = enabled(ctx) ? "enabled" : "disabled";
-        const current = record ? `Saved: ${record.modelId}\nUpdated: ${record.updatedAt}` : "No saved model for this endpoint.";
+        const current = record
+          ? `Saved: ${record.modelId}\nThinking: ${record.thinkingLevel ?? "not saved"}\nUpdated: ${record.updatedAt}`
+          : "No saved model for this endpoint.";
         const latest = await latestSelection();
         ctx.ui.notify(`Endpoint model memory (${state}): ${endpoint.provider} [${endpoint.key.slice(0, 12)}]\n${current}\n${latest}\n${diagnosis()}`, "info");
       } catch {

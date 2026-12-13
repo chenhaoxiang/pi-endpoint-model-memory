@@ -16,12 +16,14 @@ test("selection publishes complete last-choice state while preserving independen
     const store = new FileMemoryStore(directory);
     const first = endpoint("first");
     const second = endpoint("second");
-    await store.rememberSelection(first, "first-model");
-    await store.rememberSelection(second, "second-model");
+    await store.rememberSelection(first, "first-model", "high");
+    await store.rememberSelection(second, "second-model", "low");
     const latest = await new FileMemoryStore(directory).readLastSelection();
     assert.deepEqual(latest, await store.read(second));
     assert.equal(latest?.provider, "second");
+    assert.equal(latest?.thinkingLevel, "low");
     assert.equal((await store.read(first))?.modelId, "first-model");
+    assert.equal((await store.read(first))?.thinkingLevel, "high");
     await store.remember(first, "endpoint-only");
     assert.deepEqual(await store.readLastSelection(), latest);
     assert.deepEqual((await readdir(directory)).sort(), [
@@ -74,13 +76,13 @@ test("last-choice state validates schema and projects only permitted fields", as
   try {
     const store = new FileMemoryStore(directory);
     const first = endpoint("first");
-    await store.rememberSelection(first, "model");
+    await store.rememberSelection(first, "model", "medium");
     const file = join(directory, "last-selection.json");
     const valid = JSON.parse(await readFile(file, "utf8"));
     for (const invalid of [
       { ...valid, version: 2 }, { ...valid, endpointKey: "../../outside" },
       { ...valid, provider: "\u001b[31m" }, { ...valid, modelId: "bad\nmodel" },
-      { ...valid, updatedAt: "2026-02-30T00:00:00.000Z" }, null, [],
+      { ...valid, thinkingLevel: "extreme" }, { ...valid, updatedAt: "2026-02-30T00:00:00.000Z" }, null, [],
       "invalid JSON", "x".repeat(9000),
     ]) {
       const bytes = typeof invalid === "string" ? invalid : JSON.stringify(invalid);
@@ -90,11 +92,11 @@ test("last-choice state validates schema and projects only permitted fields", as
     }
     await writeFile(file, JSON.stringify({ ...valid, apiKey: "synthetic-private-value", baseUrl: "https://private.invalid" }));
     assert.deepEqual(await store.readLastSelection(), valid);
-    await store.rememberSelection(first, "repaired");
+    await store.rememberSelection(first, "repaired", "high");
     assert.equal((await store.readLastSelection())?.modelId, "repaired");
     const bytes = await readFile(file, "utf8");
     assert.ok(!bytes.includes("synthetic-private-value") && !bytes.includes("private.invalid"));
-    assert.deepEqual(Object.keys(JSON.parse(bytes)).sort(), ["version", "endpointKey", "provider", "modelId", "updatedAt"].sort());
+    assert.deepEqual(Object.keys(JSON.parse(bytes)).sort(), ["version", "endpointKey", "provider", "modelId", "thinkingLevel", "updatedAt"].sort());
   } finally { await cleanup(directory); }
 });
 
