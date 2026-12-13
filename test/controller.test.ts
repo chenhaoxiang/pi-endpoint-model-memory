@@ -4,7 +4,7 @@ import type { SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { endpointFor } from "../src/endpoint.js";
 import { registerModelMemory } from "../src/controller.js";
 import type { LaunchPolicy } from "../src/launch.js";
-import type { MemoryRecord, MemoryStore } from "../src/store.js";
+import type { MemoryRecord, MemoryStore, ThinkingLevel } from "../src/store.js";
 
 const base = "http://127.0.0.1:8317/v1";
 const fakeModel = (provider = "codex-local", id = "gpt-6-sol", baseUrl = base) =>
@@ -25,11 +25,12 @@ class MemoryStoreStub implements MemoryStore {
     if (this.failRead) throw new Error("private URL and credentials must never reach notifications");
     return this.records.get(endpoint.key);
   }
-  async remember(endpoint: { key: string; provider: string }, modelId: string) {
+  async remember(endpoint: { key: string; provider: string }, modelId: string, thinkingLevel?: ThinkingLevel) {
     this.writes++;
     if (this.failWrite) throw new Error("private state must never reach notifications");
     this.records.set(endpoint.key, {
-      version: 1, endpointKey: endpoint.key, provider: endpoint.provider, modelId, updatedAt: "2026-09-30T00:00:00.000Z",
+      version: 1, endpointKey: endpoint.key, provider: endpoint.provider, modelId, thinkingLevel,
+      updatedAt: "2026-09-30T00:00:00.000Z",
     });
   }
   async forget(endpoint: { key: string }) { this.forgotten++; this.records.delete(endpoint.key); }
@@ -44,12 +45,19 @@ function harness(launch: Partial<LaunchPolicy> = {}) {
   const candidate = fakeModel(original.provider, "gpt-6.1-sol");
   const models = new Map<string, any>([[original.id, original], [candidate.id, candidate]]);
   const notices: { message: string; type: string }[] = [];
-  const state = { auth: true, selection: true, selectionError: false, selected: 0, confirm: true, thinking: "max" };
+  const state = { auth: true, selection: true, selectionError: false, selected: 0, confirm: true, thinking: "max" as ThinkingLevel };
   const ctx: any = {
     mode: "tui", model: original, scopedModels: [],
     sessionManager: { getBranch: () => [] },
     modelRegistry: { find: (_provider: string, id: string) => models.get(id), hasConfiguredAuth: () => state.auth },
     ui: { notify: (message: string, type: string) => notices.push({ message, type }), confirm: async () => state.confirm },
+  };
+  const notifyThinking = (level: ThinkingLevel, previousLevel: ThinkingLevel) =>
+    handlers.get("thinking_level_select")?.({ type: "thinking_level_select", level, previousLevel }, ctx);
+  const think = (level: ThinkingLevel) => {
+    const previousLevel = state.thinking;
+    state.thinking = level;
+    if (level !== previousLevel) return notifyThinking(level, previousLevel);
   };
   const pi: any = {
     on(name: string, handler: any) { handlers.set(name, handler); return () => {}; },
@@ -57,29 +65,35 @@ function harness(launch: Partial<LaunchPolicy> = {}) {
     getFlag(name: string) { return flags.get(name); },
     registerCommand(name: string, options: any) { commands.set(name, options); },
     getThinkingLevel() { return state.thinking; },
-    setThinkingLevel(level: string) { state.thinking = level; },
+    setThinkingLevel(level: ThinkingLevel) { void think(level); },
     async setModel(model: any) {
       state.selected++;
       if (state.selectionError) throw new Error("private auth details");
       if (!state.selection) return false;
       const previousModel = ctx.model;
       ctx.model = model;
-      state.thinking = "medium";
+      void think("medium");
       await handlers.get("model_select")?.({ type: "model_select", model, previousModel, source: "set" }, ctx);
       return true;
     },
   };
   registerModelMemory(pi, { store, launch: { ...defaultLaunch, ...launch } });
   const endpoint = endpointFor(original)!;
-  const seed = (id = candidate.id) => store.records.set(endpoint.key, {
-    version: 1, endpointKey: endpoint.key, provider: endpoint.provider, modelId: id, updatedAt: "2026-09-30T00:00:00.000Z",
+  const seed = (id = candidate.id, thinkingLevel?: ThinkingLevel) => store.records.set(endpoint.key, {
+    version: 1, endpointKey: endpoint.key, provider: endpoint.provider, modelId: id, thinkingLevel,
+    updatedAt: "2026-09-30T00:00:00.000Z",
   });
   const start = (reason: SessionStartEvent["reason"] = "startup") =>
     handlers.get("session_start")!({ type: "session_start", reason }, ctx);
-  const select = (source = "set", model = candidate) =>
-    handlers.get("model_select")!({ type: "model_select", model, previousModel: original, source }, ctx);
+  const emitModelSelect = (model = candidate, source = "set", previousModel = ctx.model) =>
+    handlers.get("model_select")!({ type: "model_select", model, previousModel, source }, ctx);
+  const select = (source = "set", model = candidate) => {
+    const previousModel = ctx.model;
+    ctx.model = model;
+    return emitModelSelect(model, source, previousModel);
+  };
   const command = (args = "") => commands.get("endpoint-model-memory").handler(args, ctx);
-  return { store, endpoint, original, candidate, models, state, notices, ctx, flags, seed, start, select, command };
+  return { store, endpoint, original, candidate, models, state, notices, ctx, flags, seed, start, select, emitModelSelect, think, notifyThinking, command };
 }
 
 test("fresh startup restores same-endpoint model visibly without refreshing memory", async () => {
@@ -98,6 +112,122 @@ test("no history or already-selected model retains Pi's selection", async () => 
   h.seed(h.original.id); await h.start();
   assert.equal(h.state.selected, 0);
   assert.equal(h.store.writes, 0);
+});
+
+test("an already-selected model still restores its remembered thinking without a model switch or write", async () => {
+  const h = harness(); h.seed(h.original.id, "off");
+  await h.start();
+  assert.equal(h.state.selected, 0);
+  assert.equal(h.state.thinking, "off");
+  assert.equal(h.store.writes, 0);
+  assert.match(h.notices[0]!.message, /thinking: off/u);
+});
+
+test("changing only thinking updates the active choice and stale notifications do not overwrite it", async () => {
+  const h = harness(); await h.start();
+  await h.think("high");
+  await h.think("off");
+  await h.notifyThinking("high", "max");
+  assert.equal(h.store.writes, 2);
+  const saved = await h.store.read(h.endpoint);
+  assert.equal(saved?.modelId, h.original.id);
+  assert.equal(saved?.thinkingLevel, "off");
+});
+
+test("thinking and model selection still persist after an in-place model object refresh", async () => {
+  const h = harness(); await h.start();
+  // Simulate Pi recomposing the model registry without emitting model_select.
+  h.ctx.model = { ...h.original };
+  assert.notEqual(h.ctx.model, h.original);
+  await h.think("high");
+  assert.equal(h.store.writes, 1);
+  assert.equal((await h.store.read(h.endpoint))?.thinkingLevel, "high");
+
+  // Switching to a different model still defers thinking persistence until model_select.
+  h.ctx.model = h.candidate;
+  await h.think("low");
+  assert.equal(h.store.writes, 1);
+
+  // Even if an earlier listener refreshes ctx.model during model_select, the refreshed active model is saved.
+  const refreshedCandidate = { ...h.candidate };
+  h.ctx.model = refreshedCandidate;
+  await h.emitModelSelect(h.candidate, "set");
+  assert.equal(h.store.writes, 2);
+  assert.equal((await h.store.read(h.endpoint))?.modelId, h.candidate.id);
+  assert.equal((await h.store.read(h.endpoint))?.thinkingLevel, "low");
+
+  // A stale model_select whose identity no longer matches ctx.model is still ignored.
+  await h.emitModelSelect(h.original, "set");
+  assert.equal(h.store.writes, 2);
+});
+
+test("same-model clamped no-op thinking restore stays already-selected without notifying", async () => {
+  const handlers = new Map<string, (event: any, ctx: any) => Promise<void>>();
+  const commands = new Map<string, any>();
+  const flags = new Map<string, string | boolean>();
+  const store = new MemoryStoreStub();
+  const original = fakeModel();
+  const notices: { message: string; type: string }[] = [];
+  const state = { thinking: "high" as ThinkingLevel };
+  const ctx: any = {
+    mode: "tui", model: original, scopedModels: [],
+    sessionManager: { getBranch: () => [] },
+    modelRegistry: { find: () => original, hasConfiguredAuth: () => true },
+    ui: { notify: (message: string, type: string) => notices.push({ message, type }), confirm: async () => true },
+  };
+  registerModelMemory({
+    on(name: string, handler: any) { handlers.set(name, handler); return () => {}; },
+    registerFlag(name: string, options: any) { flags.set(name, options.default); },
+    getFlag(name: string) { return flags.get(name); },
+    registerCommand(name: string, options: any) { commands.set(name, options); },
+    getThinkingLevel() { return state.thinking; },
+    setThinkingLevel(level: ThinkingLevel) { state.thinking = level === "max" ? "high" : level; },
+    async setModel() { throw new Error("same-model restore must not call setModel"); },
+  } as any, { store, launch: defaultLaunch });
+  await store.remember(endpointFor(original)!, original.id, "max");
+  store.writes = 0;
+  await handlers.get("session_start")!({ type: "session_start", reason: "startup" }, ctx);
+  assert.equal(state.thinking, "high");
+  assert.equal(store.writes, 0);
+  assert.equal(notices.length, 0);
+  await commands.get("endpoint-model-memory").handler("status", ctx);
+  assert.match(notices.at(-1)!.message, /Last restore decision: already-selected /u);
+  assert.match(notices.at(-1)!.message, /Thinking: max/u);
+});
+
+test("thinking_level_select warns on unsupported endpoints and write failures without leaking details", async () => {
+  const h1 = harness();
+  h1.ctx.model = fakeModel("unsupported", "model", "not a URL");
+  await h1.start();
+  await h1.think("low");
+  assert.equal(h1.store.writes, 0);
+  assert.match(h1.notices.at(-1)!.message, /choice was not saved/u);
+  assert.equal(h1.notices.at(-1)!.type, "warning");
+
+  const h2 = harness();
+  await h2.start();
+  h2.store.failWrite = true;
+  await h2.think("low");
+  assert.equal(h2.ctx.model, h2.original);
+  assert.match(h2.notices.at(-1)!.message, /could not save the thinking level/u);
+  assert.ok(!h2.notices.at(-1)!.message.includes("private"));
+});
+
+test("status reports saved thinking level and 'not saved' for legacy records", async () => {
+  const h = harness();
+  h.seed(h.candidate.id);
+  Object.assign(h.store, {
+    readLastSelection: async () => ({
+      version: 1, endpointKey: h.endpoint.key, provider: h.candidate.provider,
+      modelId: h.candidate.id, thinkingLevel: "high" as ThinkingLevel,
+      updatedAt: "2026-10-14T00:00:00.000Z",
+    }),
+    rememberSelection: async () => { throw new Error("status must not write"); },
+  });
+  await h.command("status");
+  const msg = h.notices.at(-1)!.message;
+  assert.match(msg, /Saved: gpt-6\.1-sol\nThinking: not saved/u);
+  assert.match(msg, /Last selected: codex-local\/gpt-6\.1-sol\nThinking: high/u);
 });
 
 test("new sessions restore even after an initial continue guard", async () => {
@@ -121,7 +251,7 @@ for (const type of ["message", "custom_message", "compaction", "branch_summary"]
 for (const mode of ["print", "rpc", "json"]) {
   test(`${mode} neither restores nor records automated choices`, async () => {
     const h = harness(); h.seed(); h.ctx.mode = mode;
-    await h.start(); await h.select();
+    await h.start(); await h.select(); await h.think("high");
     assert.equal(h.store.reads, 0); assert.equal(h.store.writes, 0);
   });
 }
@@ -153,8 +283,10 @@ for (const failure of ["missing", "endpoint", "provider", "auth", "scope"]) {
 }
 
 test("matching scoped model is allowed and explicit thinking is preserved", async () => {
-  const h = harness({ explicitThinking: true }); h.seed(); h.ctx.scopedModels = [{ model: h.candidate }];
+  const h = harness({ explicitThinking: true }); h.seed(h.candidate.id, "low"); h.ctx.scopedModels = [{ model: h.candidate }];
   await h.start(); assert.equal(h.ctx.model, h.candidate); assert.equal(h.state.thinking, "max");
+  assert.equal(h.store.writes, 0);
+  assert.match(h.notices.at(-1)!.message, /thinking: max/u);
 });
 
 test("corrupt state/selection failure warnings do not leak raw error details", async () => {
@@ -179,10 +311,26 @@ test("concurrent user choice while reading history is not overwritten", async ()
   await h.start(); assert.equal(h.ctx.model.id, "user-picked"); assert.equal(h.state.selected, 0);
 });
 
+test("a thinking choice made while reading history is not overwritten", async () => {
+  const h = harness(); h.seed(h.candidate.id, "low");
+  const read = h.store.read.bind(h.store);
+  h.store.read = async endpoint => {
+    const saved = await read(endpoint);
+    await h.think("high");
+    return saved;
+  };
+  await h.start();
+  assert.equal(h.ctx.model, h.original);
+  assert.equal(h.state.thinking, "high");
+  assert.equal(h.state.selected, 0);
+});
+
 test("manual set/cycle update the independent endpoint, restore events do not", async () => {
   const h = harness();
   await h.select("restore"); assert.equal(h.store.writes, 0);
-  await h.select("cycle"); assert.equal((await h.store.read(h.endpoint))?.modelId, h.candidate.id);
+  await h.select("cycle");
+  assert.equal((await h.store.read(h.endpoint))?.modelId, h.candidate.id);
+  assert.equal((await h.store.read(h.endpoint))?.thinkingLevel, "max");
   const other = fakeModel("codex-local-8319", "gpt-6-luna", "http://127.0.0.1:8319/v1");
   await h.select("set", other);
   assert.equal((await h.store.read(endpointFor(other)!))?.modelId, "gpt-6-luna");
@@ -191,7 +339,7 @@ test("manual set/cycle update the independent endpoint, restore events do not", 
 
 test("a failed save preserves active model and reports failure", async () => {
   const h = harness(); h.store.failWrite = true; await h.select();
-  assert.equal(h.ctx.model, h.original); assert.match(h.notices.at(-1)!.message, /could not save/u);
+  assert.equal(h.ctx.model, h.candidate); assert.match(h.notices.at(-1)!.message, /could not save/u);
   assert.ok(!h.notices.at(-1)!.message.includes("private"));
 });
 
